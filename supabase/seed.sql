@@ -10,6 +10,9 @@
 -- ---------------------------------------------------------------------------
 -- Demo auth users
 -- ---------------------------------------------------------------------------
+-- public.users is NOT inserted by hand here: the auth.users insert trigger
+-- (private.handle_new_user) creates the profile row. full_name is carried in
+-- raw_user_meta_data, which is exactly what the trigger reads.
 insert into auth.users (
   id, instance_id, aud, role, email, encrypted_password, email_confirmed_at,
   raw_app_meta_data, raw_user_meta_data, created_at, updated_at
@@ -18,22 +21,15 @@ values
   ('11111111-1111-1111-1111-111111111111', '00000000-0000-0000-0000-000000000000',
    'authenticated', 'authenticated', 'owner@acme.test',
    extensions.crypt('password123', extensions.gen_salt('bf')), now(),
-   '{}'::jsonb, '{}'::jsonb, now(), now()),
+   '{}'::jsonb, '{"full_name":"Acme Owner"}'::jsonb, now(), now()),
   ('44444444-4444-4444-4444-444444444444', '00000000-0000-0000-0000-000000000000',
    'authenticated', 'authenticated', 'owner@globex.test',
    extensions.crypt('password123', extensions.gen_salt('bf')), now(),
-   '{}'::jsonb, '{}'::jsonb, now(), now()),
+   '{}'::jsonb, '{"full_name":"Globex Owner"}'::jsonb, now(), now()),
   ('99999999-9999-9999-9999-999999999999', '00000000-0000-0000-0000-000000000000',
    'authenticated', 'authenticated', 'platform@payrata.test',
    extensions.crypt('password123', extensions.gen_salt('bf')), now(),
-   '{}'::jsonb, '{}'::jsonb, now(), now())
-on conflict (id) do nothing;
-
-insert into public.users (id, email, full_name)
-values
-  ('11111111-1111-1111-1111-111111111111', 'owner@acme.test', 'Acme Owner'),
-  ('44444444-4444-4444-4444-444444444444', 'owner@globex.test', 'Globex Owner'),
-  ('99999999-9999-9999-9999-999999999999', 'platform@payrata.test', 'Platform Admin')
+   '{}'::jsonb, '{"full_name":"Platform Admin"}'::jsonb, now(), now())
 on conflict (id) do nothing;
 
 insert into public.platform_admins (user_id, notes)

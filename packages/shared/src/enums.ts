@@ -72,3 +72,47 @@ export type ErrorCategory = (typeof ERROR_CATEGORIES)[number];
 export const REFUND_STATUSES = ['pending', 'succeeded', 'failed'] as const;
 
 export type RefundStatus = (typeof REFUND_STATUSES)[number];
+
+/**
+ * The two native merchant models (mirror of the public.merchant_track DB enum).
+ *   - direct_orchestrator : Track 1. The merchant is the merchant of record for
+ *     its own sales; Payrata orchestrates Stripe Connect Direct Charges, funds
+ *     settle to the merchant's own account and Payrata tracks only its fee.
+ *   - merchant_of_record  : Track 2. Payrata's EU entity is the merchant of
+ *     record, owning the VAT position, the net-payout calculation and the
+ *     rolling reserve.
+ */
+export const MERCHANT_TRACKS = ['direct_orchestrator', 'merchant_of_record'] as const;
+
+export type MerchantTrack = (typeof MERCHANT_TRACKS)[number];
+
+/** VAT treatment applied to a merchant_of_record sale (mirror of public.vat_treatment). */
+export const VAT_TREATMENTS = [
+  'not_applicable',
+  'b2b_reverse_charge',
+  'b2c_standard',
+  'b2c_oss',
+  'out_of_scope',
+] as const;
+
+export type VatTreatment = (typeof VAT_TREATMENTS)[number];
+
+/** Rolling-reserve lifecycle (mirror of public.reserve_status). */
+export const RESERVE_STATUSES = ['held', 'released'] as const;
+
+export type ReserveStatus = (typeof RESERVE_STATUSES)[number];
+
+/** Stripe Connect onboarding lifecycle (mirror of public.stripe_onboarding_status). */
+export const STRIPE_ONBOARDING_STATUSES = [
+  'not_started',
+  'in_progress',
+  'complete',
+  'restricted',
+] as const;
+
+export type StripeOnboardingStatus = (typeof STRIPE_ONBOARDING_STATUSES)[number];
+
+/** Stripe Connect account type (mirror of public.stripe_account_type). */
+export const STRIPE_ACCOUNT_TYPES = ['standard', 'express', 'custom'] as const;
+
+export type StripeAccountType = (typeof STRIPE_ACCOUNT_TYPES)[number];
