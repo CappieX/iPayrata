@@ -204,6 +204,20 @@ importers:
         specifier: ^7.0.2
         version: 7.0.2
 
+  packages/config: {}
+
+  packages/database: {}
+
+  packages/payments: {}
+
+  packages/provider-adapters: {}
+
+  packages/security: {}
+
+  packages/shared: {}
+
+  packages/ui: {}
+
 packages:
 
   '@cacheable/memory@2.2.0':
