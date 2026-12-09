@@ -98,8 +98,8 @@ export default async function DashboardPage() {
         <div className="card">
           <h2>No merchant access yet</h2>
           <p className="muted">
-            Your account has no active merchant membership. Access is granted by invitation or
-            by an administrator.
+            Your account has no active merchant membership. Access is granted by invitation or by an
+            administrator.
           </p>
         </div>
       )}

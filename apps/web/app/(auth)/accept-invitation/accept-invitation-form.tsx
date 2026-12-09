@@ -48,8 +48,8 @@ export function AcceptInvitationForm({ token }: { token: string }) {
       <div className="card">
         <h1>Sign in to accept</h1>
         <p className="subtitle">
-          This invitation is bound to the email address it was sent to. Sign in with that
-          address, then open the invitation link again.
+          This invitation is bound to the email address it was sent to. Sign in with that address,
+          then open the invitation link again.
         </p>
         <div className="footer-links">
           <Link href="/login">Sign in</Link>

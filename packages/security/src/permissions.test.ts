@@ -122,9 +122,13 @@ describe('permission matrix — full cross product (5 roles x 14 permissions)', 
 
 describe('role hierarchy', () => {
   it('orders owner > admin > finance > operator > viewer', () => {
-    expect(
-      [...MERCHANT_ROLES].sort((a, b) => ROLE_RANK[b] - ROLE_RANK[a]),
-    ).toEqual(['owner', 'admin', 'finance', 'operator', 'viewer']);
+    expect([...MERCHANT_ROLES].sort((a, b) => ROLE_RANK[b] - ROLE_RANK[a])).toEqual([
+      'owner',
+      'admin',
+      'finance',
+      'operator',
+      'viewer',
+    ]);
   });
 
   it('every role ranks at least as high as itself', () => {

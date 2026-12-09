@@ -10,17 +10,17 @@
 
 Payrata supports two native merchant models from day one. The track is set **at merchant creation**, not per checkout — a merchant is one track or the other for their lifetime. This is enforced by `merchants.track` (enum: `direct_orchestrator`, `merchant_of_record`) and a DB trigger that only allows platform admins to change it.
 
-| Dimension | Track 1 — Direct Orchestrator | Track 2 — Merchant of Record |
-|---|---|---|
-| **Model** | Stripe Connect Direct Charges | Payrata EU entity as MoR |
-| **Who is MoR** | The merchant | Payrata EU entity (disclosed reseller) |
-| **Funds settle to** | Merchant IBAN directly | Payrata → merchant payout |
-| **Payrata revenue** | `application_fee_amount` on each charge | Spread on net payout + software fee |
-| **VAT** | Merchant's responsibility | Payrata computes at checkout |
-| **VIES check** | Not required | Required at checkout (if VAT ID provided) |
-| **Rolling reserve** | None (merchant's risk) | 10–15%, held 60–90 days, configurable per merchant |
-| **`merchant_payout_minor`** | `NULL` (Stripe settles) | `net − fee − reserve` (enforced by DB trigger) |
-| **Target merchants** | Italian clinics (medical, dental, aesthetic) and local service businesses that pass direct KYC under iSellForYou's Stripe Connect platform. Funds settle directly to the merchant IBAN; Payrata's balance sheet is not involved. | Foreign entities (Dubai, US, UK) and high-ticket merchants where Payrata EU entity acts as Merchant of Record |
+| Dimension                   | Track 1 — Direct Orchestrator                                                                                                                                                                                                    | Track 2 — Merchant of Record                                                                                  |
+| --------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------- |
+| **Model**                   | Stripe Connect Direct Charges                                                                                                                                                                                                    | Payrata EU entity as MoR                                                                                      |
+| **Who is MoR**              | The merchant                                                                                                                                                                                                                     | Payrata EU entity (disclosed reseller)                                                                        |
+| **Funds settle to**         | Merchant IBAN directly                                                                                                                                                                                                           | Payrata → merchant payout                                                                                     |
+| **Payrata revenue**         | `application_fee_amount` on each charge                                                                                                                                                                                          | Spread on net payout + software fee                                                                           |
+| **VAT**                     | Merchant's responsibility                                                                                                                                                                                                        | Payrata computes at checkout                                                                                  |
+| **VIES check**              | Not required                                                                                                                                                                                                                     | Required at checkout (if VAT ID provided)                                                                     |
+| **Rolling reserve**         | None (merchant's risk)                                                                                                                                                                                                           | 10–15%, held 60–90 days, configurable per merchant                                                            |
+| **`merchant_payout_minor`** | `NULL` (Stripe settles)                                                                                                                                                                                                          | `net − fee − reserve` (enforced by DB trigger)                                                                |
+| **Target merchants**        | Italian clinics (medical, dental, aesthetic) and local service businesses that pass direct KYC under iSellForYou's Stripe Connect platform. Funds settle directly to the merchant IBAN; Payrata's balance sheet is not involved. | Foreign entities (Dubai, US, UK) and high-ticket merchants where Payrata EU entity acts as Merchant of Record |
 
 ---
 
@@ -39,8 +39,6 @@ Inprimepay is an Italian POS/payment aggregator combining BNPL, cards, wallets, 
 The API documentation indicates a Hosted Checkout model. The merchant redirects the customer to Inprimepay's hosted checkout page:
 
 https://app.inprimepay.com/#/cpl/{MERCHANT_ID}?amount=...&type=installments&callback_url=
-
-
 
 The customer selects a payment method (BNPL provider, card, or wallet) inside Inprimepay's hosted page rather than on the merchant's website. After completion, Inprimepay sends a webhook to the merchant's `callback_url` with HMAC-SHA256 signature validation. The merchant's system receives the result; the payment flow remains within the hosted payment environment.
 
@@ -79,16 +77,16 @@ A proposed Payrata improvement is to retain hosted-checkout safety while offerin
 
 ### 1.9 Module inventory (from public documentation)
 
-| Module | Interface | Evidence |
-|---|---|---|
-| Hosted Checkout | `app.inprimepay.com/#/cpl/{MERCHANT_ID}?amount=...&type=...` | API docs |
-| Custom Payment Link API | `POST /api/custom-payment-links/openapi/generate` (X-Api-Key auth) | API docs |
-| Webhook Receiver | `POST {callback_url}` with `payment_succeeded`, HMAC-SHA256 | API docs |
-| Stripe Connect (funds) | Direct Charges on connected accounts; Inprimepay collects application fee | ToS + Stripe docs |
-| BNPL routing | Stripe child PaymentMethodConfigurations for Klarna/Scalapay/Alma/Billie | Stripe docs |
-| Merchant Dashboard | Transactions, transfers, stats, links, QR codes | Public site |
-| WooCommerce Plugin | WordPress checkout + shortcode mode | Plugin page |
-| QR / Pay-by-Link / Tap-to-Pay | Alternate entry to Hosted Checkout | Partner page |
+| Module                        | Interface                                                                 | Evidence          |
+| ----------------------------- | ------------------------------------------------------------------------- | ----------------- |
+| Hosted Checkout               | `app.inprimepay.com/#/cpl/{MERCHANT_ID}?amount=...&type=...`              | API docs          |
+| Custom Payment Link API       | `POST /api/custom-payment-links/openapi/generate` (X-Api-Key auth)        | API docs          |
+| Webhook Receiver              | `POST {callback_url}` with `payment_succeeded`, HMAC-SHA256               | API docs          |
+| Stripe Connect (funds)        | Direct Charges on connected accounts; Inprimepay collects application fee | ToS + Stripe docs |
+| BNPL routing                  | Stripe child PaymentMethodConfigurations for Klarna/Scalapay/Alma/Billie  | Stripe docs       |
+| Merchant Dashboard            | Transactions, transfers, stats, links, QR codes                           | Public site       |
+| WooCommerce Plugin            | WordPress checkout + shortcode mode                                       | Plugin page       |
+| QR / Pay-by-Link / Tap-to-Pay | Alternate entry to Hosted Checkout                                        | Partner page      |
 
 **What cannot be verified without dashboard access:** internal dashboard module structure, per-merchant provider configuration UI, onboarding verification gates, internal error handling flows.
 
@@ -125,3 +123,4 @@ sequenceDiagram
     S->>B: Settle funds directly to merchant IBAN
     P->>P: Record transaction: merchant_payout_minor = NULL
     S-->>P: Transfer application fee to Payrata
+```

@@ -27,9 +27,12 @@ export async function route(handler: () => Promise<NextResponse>): Promise<NextR
     return await handler();
   } catch (error) {
     if (error instanceof AppError) {
-      return NextResponse.json({ error: { code: error.code, message: error.message } }, {
-        status: error.status,
-      });
+      return NextResponse.json(
+        { error: { code: error.code, message: error.message } },
+        {
+          status: error.status,
+        },
+      );
     }
     console.error('[api] unhandled route error', error);
     const fallback = internalError();

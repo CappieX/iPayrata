@@ -106,7 +106,5 @@ export function hasAtLeastRole(role: MerchantRole, minimum: MerchantRole): boole
 
 /** Permissions held by `role` but not by `other` (used by the team settings screen). */
 export function missingPermissions(role: MerchantRole, other: MerchantRole): Permission[] {
-  return permissionsForRole(other).filter(
-    (permission) => !hasPermission(role, permission),
-  );
+  return permissionsForRole(other).filter((permission) => !hasPermission(role, permission));
 }

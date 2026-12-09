@@ -59,9 +59,9 @@ describe('pickActiveMerchant', () => {
 
 describe('isMerchantOfRecord', () => {
   it('is true only for a merchant_of_record tenant', () => {
-    expect(isMerchantOfRecord({ ...membership(MERCHANT_A, null), track: 'merchant_of_record' })).toBe(
-      true,
-    );
+    expect(
+      isMerchantOfRecord({ ...membership(MERCHANT_A, null), track: 'merchant_of_record' }),
+    ).toBe(true);
     expect(isMerchantOfRecord(membership(MERCHANT_B, null))).toBe(false);
     expect(isMerchantOfRecord(null)).toBe(false);
   });

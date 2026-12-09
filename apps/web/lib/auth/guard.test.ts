@@ -152,10 +152,9 @@ describe('permission matrix — 5 roles x 14 protected actions', () => {
 
 describe('denials are explicit 403s', () => {
   it('rejects with AppError forbidden and status 403', () => {
-    expect(() => requireMerchantPermission(contextFor('viewer'), MERCHANT_A, 'refund:create'))
-      .toThrowError(
-        expect.objectContaining({ name: 'AppError', code: 'forbidden', status: 403 }),
-      );
+    expect(() =>
+      requireMerchantPermission(contextFor('viewer'), MERCHANT_A, 'refund:create'),
+    ).toThrowError(expect.objectContaining({ name: 'AppError', code: 'forbidden', status: 403 }));
   });
 
   it('names the role and the capability in the message', () => {

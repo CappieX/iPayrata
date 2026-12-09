@@ -94,15 +94,13 @@ async function createMembership(input: {
   role: MerchantRole;
   joinedAt: string | null;
 }): Promise<void> {
-  const { error } = await adminClient()
-    .from('merchant_memberships')
-    .insert({
-      merchant_id: input.merchantId,
-      user_id: input.userId,
-      role: input.role,
-      status: 'active',
-      joined_at: input.joinedAt,
-    });
+  const { error } = await adminClient().from('merchant_memberships').insert({
+    merchant_id: input.merchantId,
+    user_id: input.userId,
+    role: input.role,
+    status: 'active',
+    joined_at: input.joinedAt,
+  });
   if (error) {
     throw new Error(`creating membership failed: ${error.message}`);
   }
@@ -287,7 +285,9 @@ describe.skipIf(!CAN_RUN)('M4 auth, tenancy and RBAC (live Supabase)', () => {
 
     it('lets the owner perform a membership:manage action', async () => {
       const context = await resolveActorContext(ownerClient);
-      expect(requireMerchantPermission(context, merchantOne, 'membership:manage').role).toBe('owner');
+      expect(requireMerchantPermission(context, merchantOne, 'membership:manage').role).toBe(
+        'owner',
+      );
     });
 
     it('denies that same action against a merchant the user is not a member of', async () => {
@@ -336,9 +336,9 @@ describe.skipIf(!CAN_RUN)('M4 auth, tenancy and RBAC (live Supabase)', () => {
         'operator',
       );
       // ... but only viewer in merchantTwo.
-      expect(() => requireMerchantPermission(context, merchantTwo, 'transaction:create')).toThrowError(
-        expect.objectContaining({ code: 'forbidden', status: 403 }),
-      );
+      expect(() =>
+        requireMerchantPermission(context, merchantTwo, 'transaction:create'),
+      ).toThrowError(expect.objectContaining({ code: 'forbidden', status: 403 }));
     });
   });
 

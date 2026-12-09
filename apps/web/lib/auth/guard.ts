@@ -27,9 +27,7 @@ export function requireMerchantAccess(
   context: ActorContext,
   merchantId: string,
 ): MerchantMembership {
-  const membership = context.memberships.find(
-    (candidate) => candidate.merchantId === merchantId,
-  );
+  const membership = context.memberships.find((candidate) => candidate.merchantId === merchantId);
   if (!membership) {
     throw merchantAccessDenied();
   }
