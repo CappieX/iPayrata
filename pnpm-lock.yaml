@@ -224,6 +224,9 @@ importers:
 
   apps/web:
     dependencies:
+      '@payrata/security':
+        specifier: workspace:*
+        version: link:../../packages/security
       '@payrata/shared':
         specifier: workspace:*
         version: link:../../packages/shared

@@ -35,3 +35,11 @@ export function supabaseAnonKey(): string {
 export function supabaseServiceRoleKey(): string {
   return required('SUPABASE_SERVICE_ROLE_KEY', process.env.SUPABASE_SERVICE_ROLE_KEY);
 }
+
+/**
+ * Public origin the app is served from. Used to build links that Supabase Auth
+ * and invitation e-mails have to send users back to.
+ */
+export function appBaseUrl(): string {
+  return process.env.APP_BASE_URL ?? 'http://localhost:3000';
+}
