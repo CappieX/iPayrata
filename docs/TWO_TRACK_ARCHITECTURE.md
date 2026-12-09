@@ -1,43 +1,49 @@
 # Payrata — Two-Track Architecture
 
-## Track 1: Direct Orchestrator (Stripe Connect)
-[Mermaid diagram]
-Merchant onboarded → Stripe Connect account linked → customer checkout
-→ Direct Charge on connected account → BNPL method (Klarna/Scalapay/Alma/Billie)
-→ funds settle to merchant IBAN → Payrata collects application fee
+**Status:** Approved architecture, schema implemented and verified
+**Last updated:** 2026-12-10
+**Owner:** Fitsum Mulugeta Tesfaye
 
-Key decisions:
-- Merchant is Merchant of Record
-- Funds never touch Payrata's balance sheet
-- BNPL enabled per connected account via Stripe PaymentMethodConfiguration
-- `merchant_payout_minor` is NULL (Stripe handles payout)
-- `payrata_fee_minor` tracked for revenue reporting
+---
 
-## Track 2: Merchant of Record (Payrata EU entity)
-[Mermaid diagram]
-Customer checkout → VIES check (if VAT ID provided) → VAT computed
-→ charge on Payrata platform account → payout = net − fee − reserve
-→ reserve held in merchant_reserves → release at 60-90 days
-→ monthly CSV export
+## Overview
 
-Key decisions:
-- Payrata EU entity is Merchant of Record (disclosed reseller)
-- VIES check at checkout; valid B2B = 0% reverse charge; B2C = destination country VAT
-- Payout calculated strictly on net (excluding VAT)
-- Rolling reserve 10-15% held 60-90 days, per-merchant configurable
-- `merchant_payout_minor = net − fee − reserve` enforced by DB trigger
+Payrata supports two native merchant models from day one. The track is set **at merchant creation**, not per checkout — a merchant is one track or the other for their lifetime. This is enforced by `merchants.track` (enum: `direct_orchestrator`, `merchant_of_record`) and a DB trigger that only allows platform admins to change it.
 
-## Decision table
-| | Track 1 | Track 2 |
+| | Track 1 — Direct Orchestrator | Track 2 — Merchant of Record |
 |---|---|---|
-| Merchant of Record | Merchant | Payrata EU |
-| Funds settle to | Merchant IBAN | Payrata → merchant payout |
-| VAT computed | By merchant/Stripe | By Payrata at checkout |
-| Reserve | None (merchant's risk) | 10-15%, 60-90 days |
-| Payout field | NULL | net − fee − reserve |
-| Stripe model | Connect Direct Charges | Platform charge + transfer |
+| **Model** | Stripe Connect Direct Charges | Payrata EU entity as MoR |
+| **Who is MoR** | The merchant | Payrata EU entity (disclosed reseller) |
+| **Funds settle to** | Merchant IBAN directly | Payrata → merchant payout |
+| **Payrata revenue** | `application_fee_amount` on each charge | Spread on net payout + software fee |
+| **VAT** | Merchant's responsibility | Payrata computes at checkout |
+| **VIES check** | Not required | Required at checkout (if VAT ID provided) |
+| **Rolling reserve** | None (merchant's risk) | 10–15%, held 60–90 days |
+| **`merchant_payout_minor`** | `NULL` (Stripe settles) | `net − fee − reserve` (enforced by trigger) |
+| **Target merchants** | Italian clinics, local businesses that pass direct KYC | Foreign entities (Dubai, US, UK), high-ticket merchants |
 
-## Notes for Marco
-- Reserve window implemented as specified (60-90 days). Industry standard for high-risk is 90-180 days — schema supports per-merchant configuration if you want to adjust later.
-- Track 1 end-to-end requires the Stripe Connect platform account to be set up. Confirm ready, or authorize test-mode connected accounts for the staging demo.
-- Track 2 VIES check uses the free EU VIES API — no credentials needed beyond your company's VAT number for the consultation record.
+---
+
+## Track 1 — Direct Orchestrator (Stripe Connect)
+
+```mermaid
+sequenceDiagram
+    participant M as Merchant
+    participant P as Payrata
+    participant S as Stripe Connect
+    participant BNPL as Klarna / Scalapay / Alma / Billie
+    participant C as Customer
+    participant B as Merchant IBAN
+
+    M->>P: Onboard (KYC passed)
+    P->>S: Create connected account
+    S-->>P: account_id, capabilities
+    P->>P: merchant_stripe_accounts row
+    C->>P: Checkout (payment link / QR)
+    P->>S: Create PaymentIntent on connected account<br/>(Direct Charge + application_fee_amount)
+    S->>BNPL: Route to selected BNPL method
+    BNPL-->>S: Authorization
+    S-->>P: Payment confirmed
+    S->>B: Settle funds (merchant is MoR)
+    P->>P: transactions row, merchant_payout_minor = NULL
+    S-->>P: application_fee transferred to Payrata
