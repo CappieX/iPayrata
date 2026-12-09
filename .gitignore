@@ -8,3 +8,7 @@ coverage/
 .turbo/
 *.log
 *.tsbuildinfo
+
+# Local secret-rewrite artifacts — never commit
+replacements.txt
+your-service-role-key-here
