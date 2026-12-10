@@ -20,11 +20,16 @@
  * sandbox keys and is skipped unless `KLARNA_SANDBOX_USERNAME` and
  * `KLARNA_SANDBOX_PASSWORD` are present.
  *
- * What is STILL not proven here: `provider.connection_tested`. That event is
- * emitted by the Route Handler, which resolves its actor through `next/headers`
- * and so cannot be invoked outside a Next request scope. The route carries a
- * matching TODO; closing it needs the route driven over HTTP (Supertest or a
- * Playwright test) and is tracked as an accepted gap.
+ * M7 adds the Scalapay twin: a Scalapay credential (a single Bearer API key) is
+ * stored the same way, and the placeholder key reaches Scalapay's sandbox and
+ * reports `no real credentials`; the `ok: true` branch needs a real
+ * `SCALAPAY_SANDBOX_API_KEY`.
+ *
+ * `provider.connection_tested` — the last untested M5 seam — is asserted by
+ * tests/integration/provider-connection-http.test.ts, which drives this route
+ * over HTTP against a spawned `next start`. It cannot be asserted here because
+ * the Route Handler resolves its actor through `next/headers` and so has no
+ * request scope in-process.
  *
  * Fixtures are created with the service-role key and removed in `afterAll`.
  * Vault secrets are destroyed through each fixture owner's own client, because
@@ -68,6 +73,17 @@ const PLAINTEXT_V2 = 'pk_test_m5_klarna_e5f6a7b8:shared_secret_v2';
 const KLARNA_SANDBOX_USERNAME = process.env.KLARNA_SANDBOX_USERNAME ?? '';
 const KLARNA_SANDBOX_PASSWORD = process.env.KLARNA_SANDBOX_PASSWORD ?? '';
 const HAS_KLARNA_KEYS = KLARNA_SANDBOX_USERNAME !== '' && KLARNA_SANDBOX_PASSWORD !== '';
+
+/**
+ * Placeholder Scalapay key (a single Bearer API key, not a `<username>:<secret>`
+ * pair). Deliberately not real, so the Scalapay connection test must report
+ * `no real credentials` against the live sandbox.
+ */
+const SCALAPAY_PLAINTEXT = 'sp_sandbox_key_m7_placeholder_a1b2c3d4';
+
+/** Real Scalapay sandbox key, when supplied, unlocks the `ok: true` branch. */
+const SCALAPAY_SANDBOX_API_KEY = process.env.SCALAPAY_SANDBOX_API_KEY ?? '';
+const HAS_SCALAPAY_KEYS = SCALAPAY_SANDBOX_API_KEY !== '';
 
 function assertDefined<T>(value: T | null | undefined, message: string): T {
   if (value === null || value === undefined) {
@@ -181,7 +197,7 @@ async function signInAs(user: TestUser): Promise<SupabaseClient> {
   return client;
 }
 
-async function buildFixture(label: string): Promise<Fixture> {
+async function buildFixture(label: string, provider = 'klarna'): Promise<Fixture> {
   const user = await createUser(label);
   const merchantId = await createMerchant(label, 'direct_orchestrator');
 
@@ -198,7 +214,7 @@ async function buildFixture(label: string): Promise<Fixture> {
     throw new Error(`creating the membership failed: ${error.message}`);
   }
 
-  const configurationId = await createConfiguration(merchantId, 'klarna', 'sandbox');
+  const configurationId = await createConfiguration(merchantId, provider, 'sandbox');
   const client = await signInAs(user);
   const fixture: Fixture = {
     label,
@@ -229,6 +245,7 @@ const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{
 describe.skipIf(!CAN_RUN)('M5 provider credentials in Vault (live Supabase)', () => {
   let merchantA: Fixture;
   let merchantB: Fixture;
+  let scalapayMerchant: Fixture;
 
   /** State threaded between scenarios, in execution order. */
   let firstSecretId = '';
@@ -238,6 +255,7 @@ describe.skipIf(!CAN_RUN)('M5 provider credentials in Vault (live Supabase)', ()
   beforeAll(async () => {
     merchantA = await buildFixture('M5 A');
     merchantB = await buildFixture('M5 B');
+    scalapayMerchant = await buildFixture('M7 Scalapay', 'scalapay');
   });
 
   afterAll(async () => {
@@ -627,6 +645,96 @@ describe.skipIf(!CAN_RUN)('M5 provider credentials in Vault (live Supabase)', ()
       expect(((otherMerchantRows ?? []) as { action: string }[]).map((row) => row.action)).toEqual([
         'provider.credential_stored',
       ]);
+    });
+  });
+
+  describe('Scalapay credential in Vault (M7)', () => {
+    it('stores the API key under the same per-merchant Vault convention', async () => {
+      const reference = await storeCredential(depsFor(scalapayMerchant), scalapayMerchant.context, {
+        merchantId: scalapayMerchant.merchantId,
+        provider: 'scalapay',
+        environment: 'sandbox',
+        plaintext: SCALAPAY_PLAINTEXT,
+        keyHint: 'scalapay placeholder',
+      });
+
+      expect(reference.provider).toBe('scalapay');
+      expect(reference.vaultSecretId).toMatch(UUID_PATTERN);
+      expect(reference.keyHint).toBe('scalapay placeholder');
+      // The returned reference is safe to hand to a client.
+      expect(JSON.stringify(reference)).not.toContain(SCALAPAY_PLAINTEXT);
+
+      // The secret name follows the same convention as Klarna's.
+      expect(await scalapayMerchant.vault.secretName(reference.vaultSecretId)).toMatch(
+        secretNamePattern(scalapayMerchant.merchantId, 'scalapay', 'sandbox'),
+      );
+
+      const { data } = await adminClient()
+        .from('provider_credentials')
+        .select('*')
+        .eq('id', reference.id)
+        .single();
+      const row = assertDefined(
+        data as Record<string, unknown> | null,
+        'no Scalapay credential row stored',
+      );
+      expect(JSON.stringify(row)).not.toContain(SCALAPAY_PLAINTEXT);
+    });
+
+    it('reaches the Scalapay sandbox and reports the placeholder key as not real', async () => {
+      const loaded = assertDefined(
+        await getCredential(depsFor(scalapayMerchant), scalapayMerchant.context, {
+          merchantId: scalapayMerchant.merchantId,
+          provider: 'scalapay',
+          environment: 'sandbox',
+        }),
+        'expected a stored Scalapay credential',
+      );
+      expect(loaded.plaintext).toBe(SCALAPAY_PLAINTEXT);
+
+      // Live call to https://integration.api.scalapay.com: the placeholder key
+      // is rejected with 401, which the adapter reports as `no real credentials`.
+      const result = await testProviderConnection({
+        provider: 'scalapay',
+        environment: 'sandbox',
+        plaintext: loaded.plaintext,
+      });
+
+      expect(result.ok).toBe(false);
+      expect(result.reason).toBe('no real credentials');
+      expect(result.latency_ms).toBeGreaterThanOrEqual(0);
+      expect(JSON.stringify(result)).not.toContain(SCALAPAY_PLAINTEXT);
+    });
+  });
+
+  describe.runIf(HAS_SCALAPAY_KEYS)('scalapay connection test with a real sandbox key', () => {
+    it('reports ok for a genuine sandbox key stored in Vault', async () => {
+      await rotateCredential(depsFor(scalapayMerchant), scalapayMerchant.context, {
+        merchantId: scalapayMerchant.merchantId,
+        provider: 'scalapay',
+        environment: 'sandbox',
+        plaintext: SCALAPAY_SANDBOX_API_KEY,
+        keyHint: 'real sandbox key',
+      });
+
+      const loaded = assertDefined(
+        await getCredential(depsFor(scalapayMerchant), scalapayMerchant.context, {
+          merchantId: scalapayMerchant.merchantId,
+          provider: 'scalapay',
+          environment: 'sandbox',
+        }),
+        'expected the rotated Scalapay sandbox credential to be loadable',
+      );
+
+      const result = await testProviderConnection({
+        provider: 'scalapay',
+        environment: 'sandbox',
+        plaintext: loaded.plaintext,
+      });
+
+      expect(result.ok).toBe(true);
+      expect(result.reason).toBeNull();
+      expect(result.error).toBeNull();
     });
   });
 });

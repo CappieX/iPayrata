@@ -1,0 +1,28 @@
+-- Migration: add_stripe_provider
+-- Purpose:  Track 1 (direct_orchestrator) settles every sale on the merchant's own
+--           Stripe Connect account through a Direct Charge, so a Track 1
+--           transaction is recorded with provider = 'stripe'. The Phase 1 enum
+--           only knew the BNPL adapters ('klarna', 'scalapay'); this adds the
+--           missing value.
+--
+--           This is the database half of the TS<->DB enum mirror declared in
+--           20261209161757_enable_extensions_and_types.sql. The matching change is
+--           PAYMENT_PROVIDERS in packages/shared/src/enums.ts. If the two ever
+--           disagree, a Track 1 transaction cannot be written at all: the insert
+--           is rejected by the enum before RLS is even consulted.
+--
+--           Note this deliberately does NOT add a 'stripe' row to
+--           public.payment_providers. That catalog lists the providers a merchant
+--           configures *with its own API credentials* for direct orchestration
+--           (klarna, scalapay). Stripe Connect is the platform's own rail, driven
+--           with the platform key, so keeping the catalog free of 'stripe' means
+--           merchant_provider_configs -- which has a FK to it -- cannot be pointed
+--           at Stripe by mistake. transactions.provider and
+--           transaction_attempts.provider have no such FK, so recording a Stripe
+--           charge needs only this enum label.
+--
+-- `add value if not exists` is idempotent. The label is only *declared* here and
+-- never *used* in this migration or its transaction, which is what keeps the
+-- statement legal to run inside the migration's transaction block.
+
+alter type public.payment_provider add value if not exists 'stripe';

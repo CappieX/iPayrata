@@ -1,23 +1,30 @@
 /**
  * Provider connection test.
  *
- * The two supported providers are tested to different depths, and the result
- * says which one it was:
+ * Both supported providers are now tested with a live adapter call, and the
+ * result's `note` says which one was made:
  *
- *   * klarna   — M6 wired the real adapter, so the test makes one authenticated
- *                call against Klarna's sandbox: `KlarnaAdapter.ping()`, a GET on
- *                an order id that cannot exist. Klarna authenticates before it
- *                resolves the resource, so a rejected credential answers 401
- *                (`no real credentials`) and a genuine sandbox key answers 404,
- *                which the ping reads as `ok`.
- *   * scalapay — the adapter is M7. Its test is a shape check only and says so
- *                plainly: no request is made, and `ok: true` must NOT be read as
- *                "Scalapay accepted these keys".
+ *   * klarna   — M6 wired the real adapter: `KlarnaAdapter.ping()` GETs an order
+ *                id that cannot exist from the Order Management API. Klarna
+ *                authenticates before it resolves the resource, so a rejected
+ *                credential answers 401 (`no real credentials`) and a genuine
+ *                sandbox key answers 404, which the ping reads as `ok`.
+ *   * scalapay — M7 wired the real adapter: `ScalapayAdapter.ping()` reads a
+ *                payment token that cannot exist from the Payments API. Scalapay
+ *                likewise authenticates first, so a rejected key answers 401
+ *                (`no real credentials`) and a genuine sandbox key answers
+ *                404/422, which the ping reads as `ok`.
+ *   * stripe   — no credential test exists, and there is nothing to ping. Track 1
+ *                reaches Stripe through the platform's Connect account with the
+ *                platform key (see lib/stripe), so a merchant has no Stripe secret
+ *                of its own. It is reported explicitly as `unsupported_provider`
+ *                rather than being routed into the Scalapay branch.
  *
- * Before either path, the stored value goes through {@link inspectCredential}, so
+ * Before either live path, the stored value goes through {@link inspectCredential}, so
  * an absent or malformed credential fails fast with no network call. That covers
  * the realistic failure modes (never stored, Vault entry deleted behind the
- * reference, empty or truncated paste) without contacting a provider.
+ * reference, empty or truncated paste) without contacting a provider; the
+ * resulting `note` records that no request was made.
  *
  * The credential value never appears in the result: failures are reported as a
  * fixed message keyed by a stable code, so nothing derived from the secret can
@@ -25,8 +32,11 @@
  */
 import {
   KlarnaAdapter,
+  ScalapayAdapter,
   parseKlarnaCredential,
+  parseScalapayCredential,
   type KlarnaPingFailure,
+  type ScalapayPingFailure,
 } from '@payrata/provider-adapters';
 import type { Environment, PaymentProvider } from '@payrata/shared';
 
@@ -52,6 +62,13 @@ export const SHAPE_FAILURE_MESSAGE: Record<CredentialShapeFailure, string> = {
 /** Reported when a Klarna credential is not of the `<username>:<password>` shape. */
 export const MALFORMED_KLARNA_CREDENTIAL = 'malformed_klarna_credential';
 
+/** Reported for a provider that has no merchant-credential connection test. */
+export const UNSUPPORTED_PROVIDER_TEST = 'unsupported_provider';
+
+/** Why Stripe cannot be pinged with a merchant credential. */
+export const STRIPE_CONNECT_NOTE =
+  'Stripe Connect is configured with the Payrata platform account, not a per-merchant credential, so there is no key to test here (see lib/stripe).';
+
 /**
  * Returns the reason a credential is unusable, or null when it looks like a
  * credential. The value itself is never included in the outcome.
@@ -76,9 +93,9 @@ export function inspectCredential(plaintext: string | null): CredentialShapeFail
   return null;
 }
 
-/** The disclosure that accompanies every shape-only result. */
+/** The disclosure that accompanies a result where no request was made. */
 export function connectionTestNote(provider: PaymentProvider): string {
-  return `Shape validation only — no HTTP request was made to ${provider}. The ${provider} adapter is not wired yet.`;
+  return `Shape validation only — no HTTP request was made to ${provider}.`;
 }
 
 /** The disclosure that accompanies every Klarna result. */
@@ -86,9 +103,14 @@ export function klarnaConnectionNote(): string {
   return 'Live Klarna sandbox call: reads a non-existent order from the Order Management API. No order is created or charged.';
 }
 
+/** The disclosure that accompanies every Scalapay result. */
+export function scalapayConnectionNote(): string {
+  return 'Live Scalapay sandbox call: reads a non-existent payment token from the Payments API. No order is created or charged.';
+}
+
 export interface ConnectionTestResult {
   ok: boolean;
-  /** Real round-trip time for Klarna; always 0 for the shape-only providers. */
+  /** Real round-trip time for a live call; 0 when the shape gate short-circuited. */
   latency_ms: number;
   /** Stable machine-readable reason; null when `ok` is true. */
   reason: string | null;
@@ -98,14 +120,14 @@ export interface ConnectionTestResult {
 
 export interface ConnectionTestInput {
   provider: PaymentProvider;
-  /** Which environment's credential to use (Klarna picks its base URL from this). */
+  /** Which environment's credential to use (each adapter picks its base URL from this). */
   environment: Environment;
   /** The decrypted credential, or null when Vault had nothing to return. */
   plaintext: string | null;
 }
 
 export interface ConnectionTestOptions {
-  /** Injected HTTP client for the Klarna ping. Defaults to the global `fetch`. */
+  /** Injected HTTP client for the live ping. Defaults to the global `fetch`. */
   fetchImpl?: typeof fetch;
   /** Injected clock (ms since epoch), for deterministic latency in tests. */
   now?: () => number;
@@ -125,15 +147,38 @@ function shapeFailureResult(
 }
 
 /**
- * Runs the connection test. Only the Klarna path performs I/O; it is the
- * caller's job to have loaded the credential server-side (see
- * lib/providers/credentials.ts), and never to serialize the credential itself.
+ * The result for a provider that is not configured with a merchant credential.
+ * Answering explicitly keeps it out of the Klarna/Scalapay branches, which would
+ * otherwise mis-route it into a Scalapay sandbox call.
+ */
+function unsupportedProviderResult(): ConnectionTestResult {
+  return {
+    ok: false,
+    latency_ms: 0,
+    reason: UNSUPPORTED_PROVIDER_TEST,
+    error: STRIPE_CONNECT_NOTE,
+    note: STRIPE_CONNECT_NOTE,
+  };
+}
+
+/**
+ * Runs the connection test. Both supported providers perform a live sandbox
+ * call; the shape gate above short-circuits before any I/O. It is the caller's
+ * job to have loaded the credential server-side (see lib/providers/credentials.ts),
+ * and never to serialize the credential itself.
  */
 export async function testProviderConnection(
   input: ConnectionTestInput,
   options: ConnectionTestOptions = {},
 ): Promise<ConnectionTestResult> {
   const { provider, plaintext } = input;
+
+  // Stripe has no merchant credential to shape-check or ping — the Track 1 rail
+  // is driven with the platform Connect account. Decided before the shape gate so
+  // an absent ciphertext cannot mask the more specific answer.
+  if (provider === 'stripe') {
+    return unsupportedProviderResult();
+  }
 
   if (plaintext === null) {
     return shapeFailureResult(provider, 'missing');
@@ -146,15 +191,7 @@ export async function testProviderConnection(
   if (provider === 'klarna') {
     return testKlarnaConnection(plaintext, input.environment, options);
   }
-
-  // Scalapay (M7) and any provider without an adapter yet: shape-only.
-  return {
-    ok: true,
-    latency_ms: 0,
-    reason: null,
-    error: null,
-    note: connectionTestNote(provider),
-  };
+  return testScalapayConnection(plaintext, input.environment, options);
 }
 
 /**
@@ -194,5 +231,35 @@ async function testKlarnaConnection(
     reason,
     error: ping.ok ? null : (ping.message ?? reason),
     note: klarnaConnectionNote(),
+  };
+}
+
+/**
+ * The Scalapay path: the stored value is the Bearer API key, so it is passed
+ * through as-is, then the sandbox is pinged. A 401 becomes `no real
+ * credentials`; anything else the ping can report is passed through unchanged.
+ */
+async function testScalapayConnection(
+  plaintext: string,
+  environment: Environment,
+  options: ConnectionTestOptions,
+): Promise<ConnectionTestResult> {
+  const credentials = parseScalapayCredential(plaintext) ?? { apiKey: plaintext };
+
+  const adapter = new ScalapayAdapter({
+    credentials,
+    environment,
+    ...(options.fetchImpl !== undefined ? { fetchImpl: options.fetchImpl } : {}),
+    ...(options.now !== undefined ? { now: options.now } : {}),
+  });
+
+  const ping = await adapter.ping();
+  const reason: ScalapayPingFailure | null = ping.reason;
+  return {
+    ok: ping.ok,
+    latency_ms: ping.latencyMs,
+    reason,
+    error: ping.ok ? null : (ping.message ?? reason),
+    note: scalapayConnectionNote(),
   };
 }

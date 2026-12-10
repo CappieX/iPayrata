@@ -15,11 +15,11 @@ interface ConnectionTestResponse {
 /**
  * Runs the connection test for one provider configuration.
  *
- * For Klarna the verdict comes from a live sandbox call (see the route and
- * lib/providers/connection-test.ts); for Scalapay it is still a shape check. The
- * `note` states which it was, so the disclosure is always accurate. The response
- * never contains a credential: the secret is decrypted inside the Route Handler
- * and stays there.
+ * Both providers are exercised with a live sandbox call (see the route and
+ * lib/providers/connection-test.ts): the verdict comes from the adapter's ping,
+ * and the `note` states which call was made, so the disclosure is always
+ * accurate. The response never contains a credential: the secret is decrypted
+ * inside the Route Handler and stays there.
  */
 export function TestConnectionButton({
   configurationId,
@@ -72,7 +72,9 @@ export function TestConnectionButton({
             {result.ok
               ? provider === 'klarna'
                 ? 'Klarna accepted the stored credential.'
-                : 'The stored credential is present and well-formed.'
+                : provider === 'scalapay'
+                  ? 'Scalapay accepted the stored credential.'
+                  : 'The stored credential is present and well-formed.'
               : result.error}
           </div>
           <div className="muted">{result.note}</div>

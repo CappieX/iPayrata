@@ -31,8 +31,25 @@ export const ATTEMPT_STATUSES = [
 
 export type AttemptStatus = (typeof ATTEMPT_STATUSES)[number];
 
-/** Payment providers implemented by Payrata (Phase 1). */
-export const PAYMENT_PROVIDERS = ['klarna', 'scalapay'] as const;
+/**
+ * Payment providers known to the platform.
+ *
+ * `klarna` and `scalapay` are the Phase 1 BNPL adapters: a merchant configures
+ * its own API credentials for them and the transaction engine resolves them
+ * through the provider registry.
+ *
+ * `stripe` is not a registry adapter. It names the Track 1 (direct_orchestrator)
+ * rail, where the charge is a Stripe Connect Direct Charge created with the
+ * *platform* key on the merchant's connected account — see apps/web/lib/stripe
+ * and docs/TWO_TRACK_ARCHITECTURE.md. `providerRegistry.get('stripe')` therefore
+ * throws `UnknownProviderError` until a full Stripe adapter is registered; the
+ * Track 1 checkout route calls the Direct Charge code directly rather than
+ * through the registry.
+ *
+ * Mirror of the public.payment_provider DB enum (see
+ * supabase/migrations/20261210150000_add_stripe_provider.sql).
+ */
+export const PAYMENT_PROVIDERS = ['klarna', 'scalapay', 'stripe'] as const;
 
 export type PaymentProvider = (typeof PAYMENT_PROVIDERS)[number];
 

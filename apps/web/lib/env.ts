@@ -43,3 +43,16 @@ export function supabaseServiceRoleKey(): string {
 export function appBaseUrl(): string {
   return process.env.APP_BASE_URL ?? 'http://localhost:3000';
 }
+
+/**
+ * Stripe secret API key. Server-only; must never reach a client bundle.
+ *
+ * Until Marco confirms the Payrata platform Stripe account (and its Connect
+ * settings), the only key that exists is a Connect *test-mode* key
+ * (`sk_test_...`). lib/stripe/client.ts derives the mode from the prefix so the
+ * Connect code can state which mode it is running in; a live key must not be
+ * added until the platform account is confirmed.
+ */
+export function stripeSecretKey(): string {
+  return required('STRIPE_SECRET_KEY', process.env.STRIPE_SECRET_KEY);
+}

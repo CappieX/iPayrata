@@ -5,6 +5,8 @@ import {
   MAX_CREDENTIAL_LENGTH,
   MIN_CREDENTIAL_LENGTH,
   SHAPE_FAILURE_MESSAGE,
+  STRIPE_CONNECT_NOTE,
+  UNSUPPORTED_PROVIDER_TEST,
   inspectCredential,
   testProviderConnection,
 } from './connection-test';
@@ -218,46 +220,130 @@ describe('testProviderConnection (Klarna, live ping)', () => {
   });
 });
 
-describe('testProviderConnection (Scalapay stays a shape-only stub)', () => {
-  it('passes a well-formed credential with zero latency and no request', async () => {
-    const result = await testProviderConnection({
-      provider: 'scalapay',
-      environment: 'sandbox',
-      plaintext: VALID,
-    });
+describe('testProviderConnection (Scalapay, live ping)', () => {
+  /** A value that satisfies every shape rule and looks like a Scalapay key. */
+  const SCALAPAY_VALID = 'sp_sandbox_key_9a8b7c6d5e4f';
+
+  it('reports ok when Scalapay authenticates (404 on a non-existent token)', async () => {
+    const { fetchImpl, captured } = responds(
+      jsonResponse(404, { errorCode: '404', message: 'Order not found' }),
+    );
+    const result = await testProviderConnection(
+      { provider: 'scalapay', environment: 'sandbox', plaintext: SCALAPAY_VALID },
+      { fetchImpl, now: clock(2_000, 2_055) },
+    );
+
     expect(result.ok).toBe(true);
-    expect(result.latency_ms).toBe(0);
     expect(result.reason).toBeNull();
     expect(result.error).toBeNull();
-    expect(result.note).toContain('no HTTP request was made');
-    expect(result.note).toContain('scalapay');
+    expect(result.latency_ms).toBe(55);
+    expect(result.note).toContain('Scalapay sandbox');
+
+    // It pings the sandbox payments API with a token that cannot exist.
+    expect(captured.urls[0]).toBe('https://integration.api.scalapay.com/v2/payments/0000000000');
+    expect(captured.authorizations[0]).toMatch(/^Bearer /);
+  });
+
+  it('reports ok when Scalapay answers 422 (invalid token, key accepted)', async () => {
+    const { fetchImpl } = responds(jsonResponse(422, { errorCode: '422' }));
+    const result = await testProviderConnection(
+      { provider: 'scalapay', environment: 'sandbox', plaintext: SCALAPAY_VALID },
+      { fetchImpl },
+    );
+    expect(result.ok).toBe(true);
+    expect(result.reason).toBeNull();
+  });
+
+  it('reports "no real credentials" when Scalapay rejects the key (401)', async () => {
+    const { fetchImpl } = responds(jsonResponse(401, { errorCode: '401' }));
+    const result = await testProviderConnection(
+      { provider: 'scalapay', environment: 'sandbox', plaintext: SCALAPAY_VALID },
+      { fetchImpl },
+    );
+    expect(result.ok).toBe(false);
+    expect(result.reason).toBe('no real credentials');
+    expect(result.error).not.toBeNull();
+  });
+
+  it('reports "provider unreachable" when the host cannot be reached', async () => {
+    const { fetchImpl } = unreachable();
+    const result = await testProviderConnection(
+      { provider: 'scalapay', environment: 'sandbox', plaintext: SCALAPAY_VALID },
+      { fetchImpl },
+    );
+    expect(result.ok).toBe(false);
+    expect(result.reason).toBe('provider unreachable');
+  });
+
+  it('reports an unexpected response for any other status', async () => {
+    const { fetchImpl } = responds(jsonResponse(500, { errorCode: '500' }));
+    const result = await testProviderConnection(
+      { provider: 'scalapay', environment: 'sandbox', plaintext: SCALAPAY_VALID },
+      { fetchImpl },
+    );
+    expect(result.ok).toBe(false);
+    expect(result.reason).toBe('unexpected response');
+  });
+
+  it('targets the production host for a production credential', async () => {
+    const { fetchImpl, captured } = responds(jsonResponse(404, {}));
+    await testProviderConnection(
+      { provider: 'scalapay', environment: 'production', plaintext: SCALAPAY_VALID },
+      { fetchImpl },
+    );
+    expect(captured.urls[0]?.startsWith('https://api.scalapay.com/')).toBe(true);
   });
 
   it('does not report ok when the credential shape is wrong', async () => {
-    const result = await testProviderConnection({
-      provider: 'scalapay',
-      environment: 'sandbox',
-      plaintext: 'abc',
-    });
-    expect(result.ok).toBe(false);
-    expect(result.reason).toBe('too_short');
-  });
-
-  it('never calls a Klarna adapter, whatever the credential', async () => {
-    // Scalapay must not reach Klarna's host even for a colon-shaped value.
     const { fetchImpl, captured } = responds(jsonResponse(404, {}));
-    await testProviderConnection(
-      { provider: 'scalapay', environment: 'sandbox', plaintext: KLARNA_VALID },
+    const result = await testProviderConnection(
+      { provider: 'scalapay', environment: 'sandbox', plaintext: 'abc' },
       { fetchImpl },
     );
+    expect(result.ok).toBe(false);
+    expect(result.reason).toBe('too_short');
+    // The shape gate short-circuits before any HTTP client is touched.
     expect(captured.urls).toEqual([]);
+  });
+});
+
+describe('testProviderConnection (Stripe, no credential test)', () => {
+  it('reports an unsupported provider without touching the network', async () => {
+    const { fetchImpl, captured } = responds(jsonResponse(404, {}));
+    const result = await testProviderConnection(
+      { provider: 'stripe', environment: 'sandbox', plaintext: VALID },
+      { fetchImpl },
+    );
+
+    expect(result.ok).toBe(false);
+    expect(result.reason).toBe(UNSUPPORTED_PROVIDER_TEST);
+    expect(result.error).toBe(STRIPE_CONNECT_NOTE);
+    expect(result.latency_ms).toBe(0);
+    // It is not silently routed into the Scalapay sandbox call.
+    expect(captured.urls).toEqual([]);
+  });
+
+  it('answers the same way when no credential is present', async () => {
+    const result = await testProviderConnection({
+      provider: 'stripe',
+      environment: 'sandbox',
+      plaintext: null,
+    });
+    expect(result.reason).toBe(UNSUPPORTED_PROVIDER_TEST);
   });
 });
 
 describe('the result never carries the credential', () => {
   it('redacts the value for every provider and outcome', async () => {
     const results = await Promise.all([
-      testProviderConnection({ provider: 'scalapay', environment: 'sandbox', plaintext: VALID }),
+      testProviderConnection(
+        { provider: 'scalapay', environment: 'sandbox', plaintext: VALID },
+        { fetchImpl: responds(jsonResponse(401, {})).fetchImpl },
+      ),
+      testProviderConnection(
+        { provider: 'scalapay', environment: 'sandbox', plaintext: VALID },
+        { fetchImpl: responds(jsonResponse(404, {})).fetchImpl },
+      ),
       testProviderConnection(
         { provider: 'klarna', environment: 'sandbox', plaintext: KLARNA_VALID },
         { fetchImpl: responds(jsonResponse(401, {})).fetchImpl },
