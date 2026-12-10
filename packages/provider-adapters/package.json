@@ -12,5 +12,8 @@
   },
   "dependencies": {
     "@payrata/shared": "workspace:*"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.11"
   }
 }

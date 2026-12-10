@@ -13,6 +13,7 @@
     "test:integration": "vitest run --config vitest.integration.config.ts"
   },
   "dependencies": {
+    "@payrata/provider-adapters": "workspace:*",
     "@payrata/security": "workspace:*",
     "@payrata/shared": "workspace:*",
     "@payrata/ui": "workspace:*",

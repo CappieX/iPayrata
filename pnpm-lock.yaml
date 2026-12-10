@@ -224,6 +224,9 @@ importers:
 
   apps/web:
     dependencies:
+      '@payrata/provider-adapters':
+        specifier: workspace:*
+        version: link:../../packages/provider-adapters
       '@payrata/security':
         specifier: workspace:*
         version: link:../../packages/security
@@ -278,6 +281,10 @@ importers:
       '@payrata/shared':
         specifier: workspace:*
         version: link:../shared
+    devDependencies:
+      '@types/node':
+        specifier: ^26.6.11
+        version: 26.6.11
 
   packages/security:
     dependencies:
