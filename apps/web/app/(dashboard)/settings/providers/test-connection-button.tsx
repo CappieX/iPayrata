@@ -7,15 +7,19 @@ import { postJson } from '../../../../lib/api-client';
 interface ConnectionTestResponse {
   ok: boolean;
   latency_ms: number;
+  reason: string | null;
   error: string | null;
   note: string;
 }
 
 /**
- * Runs the M5 connection test for one provider configuration.
+ * Runs the connection test for one provider configuration.
  *
- * The response contains a verdict and a disclosure, never a credential: the
- * secret is decrypted inside the Route Handler and stays there.
+ * For Klarna the verdict comes from a live sandbox call (see the route and
+ * lib/providers/connection-test.ts); for Scalapay it is still a shape check. The
+ * `note` states which it was, so the disclosure is always accurate. The response
+ * never contains a credential: the secret is decrypted inside the Route Handler
+ * and stays there.
  */
 export function TestConnectionButton({
   configurationId,
@@ -65,7 +69,11 @@ export function TestConnectionButton({
             {result.ok ? 'Credential accepted' : 'Credential rejected'} ({provider})
           </strong>
           <div>
-            {result.ok ? 'The stored credential is present and well-formed.' : result.error}
+            {result.ok
+              ? provider === 'klarna'
+                ? 'Klarna accepted the stored credential.'
+                : 'The stored credential is present and well-formed.'
+              : result.error}
           </div>
           <div className="muted">{result.note}</div>
         </div>

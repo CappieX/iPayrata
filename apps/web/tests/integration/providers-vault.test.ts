@@ -1,6 +1,6 @@
 /**
- * M5 integration suite — provider credential storage in Supabase Vault, and the
- * connection test, against the live Supabase project.
+ * M5 + M6 integration suite — provider credential storage in Supabase Vault, and
+ * the connection test, against the live Supabase project.
  *
  * These tests hit a real database because the properties M5 claims are
  * properties of the database interaction:
@@ -13,11 +13,18 @@
  *   * rotation moves the reference, destroys the superseded secret in Vault and
  *     appends an audit event naming both ids.
  *
- * What is NOT proven here: `provider.connection_tested`. That event is emitted
- * by the Route Handler, which resolves its actor through `next/headers` and so
- * cannot be invoked outside a Next request scope. The shape check itself is
- * covered by the connection test's unit suite, and the Route Handler wiring is
- * the only untested seam.
+ * M6 adds one live-network assertion: with a placeholder `<username>:<password>`
+ * Klarna credential stored, `testProviderConnection` reaches Klarna's sandbox and
+ * reports `ok: false, reason: 'no real credentials'`. That case therefore needs
+ * outbound HTTPS to `api.playground.klarna.com`; the `ok: true` branch needs real
+ * sandbox keys and is skipped unless `KLARNA_SANDBOX_USERNAME` and
+ * `KLARNA_SANDBOX_PASSWORD` are present.
+ *
+ * What is STILL not proven here: `provider.connection_tested`. That event is
+ * emitted by the Route Handler, which resolves its actor through `next/headers`
+ * and so cannot be invoked outside a Next request scope. The route carries a
+ * matching TODO; closing it needs the route driven over HTTP (Supertest or a
+ * Playwright test) and is tracked as an accepted gap.
  *
  * Fixtures are created with the service-role key and removed in `afterAll`.
  * Vault secrets are destroyed through each fixture owner's own client, because
@@ -49,9 +56,18 @@ const SERVICE_ROLE_KEY = process.env.SUPABASE_SERVICE_ROLE_KEY ?? '';
 
 const CAN_RUN = SUPABASE_URL !== '' && SUPABASE_ANON_KEY !== '' && SERVICE_ROLE_KEY !== '';
 
-/** Live secrets need no provider format; they only have to be credential-shaped. */
-const PLAINTEXT_V1 = 'sk_test_m5_klarna_a1b2c3d4';
-const PLAINTEXT_V2 = 'sk_test_m5_klarna_e5f6a7b8';
+/**
+ * Placeholder Klarna credentials in the stored `<username>:<password>` shape.
+ * They are deliberately not real keys, so the Klarna connection test must report
+ * `no real credentials` against the live sandbox.
+ */
+const PLAINTEXT_V1 = 'pk_test_m5_klarna_a1b2c3d4:shared_secret_v1';
+const PLAINTEXT_V2 = 'pk_test_m5_klarna_e5f6a7b8:shared_secret_v2';
+
+/** Real sandbox keys, when supplied, unlock the `ok: true` branch. */
+const KLARNA_SANDBOX_USERNAME = process.env.KLARNA_SANDBOX_USERNAME ?? '';
+const KLARNA_SANDBOX_PASSWORD = process.env.KLARNA_SANDBOX_PASSWORD ?? '';
+const HAS_KLARNA_KEYS = KLARNA_SANDBOX_USERNAME !== '' && KLARNA_SANDBOX_PASSWORD !== '';
 
 function assertDefined<T>(value: T | null | undefined, message: string): T {
   if (value === null || value === undefined) {
@@ -342,7 +358,7 @@ describe.skipIf(!CAN_RUN)('M5 provider credentials in Vault (live Supabase)', ()
       ).rejects.toMatchObject({ code: 'conflict', status: 409 });
     });
 
-    it('passes the connection test because the credential is present and well-formed', async () => {
+    it('reaches the Klarna sandbox and reports the placeholder key as not real', async () => {
       const loaded = assertDefined(
         await getCredential(depsFor(merchantA), merchantA.context, {
           merchantId: merchantA.merchantId,
@@ -352,16 +368,18 @@ describe.skipIf(!CAN_RUN)('M5 provider credentials in Vault (live Supabase)', ()
         'expected a stored credential',
       );
 
-      const result = testProviderConnection({
+      // Live call to https://api.playground.klarna.com: the placeholder key is
+      // rejected with 401, which the adapter reports as `no real credentials`.
+      const result = await testProviderConnection({
         provider: 'klarna',
+        environment: 'sandbox',
         plaintext: loaded.plaintext,
       });
 
-      expect(result.ok).toBe(true);
-      expect(result.error).toBeNull();
-      expect(result.latency_ms).toBe(0);
-      // The disclosure that M5 makes no provider call must be part of the result.
-      expect(result.note).toContain('no HTTP request was made');
+      expect(result.ok).toBe(false);
+      expect(result.reason).toBe('no real credentials');
+      expect(result.latency_ms).toBeGreaterThanOrEqual(0);
+      // No secret material, and no echo of the credential, in the result.
       expect(JSON.stringify(result)).not.toContain(PLAINTEXT_V1);
     });
 
@@ -430,7 +448,7 @@ describe.skipIf(!CAN_RUN)('M5 provider credentials in Vault (live Supabase)', ()
         merchantId: merchantB.merchantId,
         provider: 'klarna',
         environment: 'sandbox',
-        plaintext: 'sk_test_m5_klarna_b9c8d7e6',
+        plaintext: 'pk_test_m5_klarna_b9c8d7e6:shared_secret_b',
         keyHint: 'sandbox key B',
       });
       expect(reference.vaultSecretId).not.toBe(firstSecretId);
@@ -443,7 +461,7 @@ describe.skipIf(!CAN_RUN)('M5 provider credentials in Vault (live Supabase)', ()
         }),
         'expected the second merchant credential to be loadable',
       );
-      expect(loaded.plaintext).toBe('sk_test_m5_klarna_b9c8d7e6');
+      expect(loaded.plaintext).toBe('pk_test_m5_klarna_b9c8d7e6:shared_secret_b');
     });
   });
 
@@ -497,9 +515,14 @@ describe.skipIf(!CAN_RUN)('M5 provider credentials in Vault (live Supabase)', ()
         'expected the rotated credential to be loadable',
       );
       expect(loaded.plaintext).toBe(PLAINTEXT_V2);
-      expect(testProviderConnection({ provider: 'klarna', plaintext: loaded.plaintext }).ok).toBe(
-        true,
-      );
+
+      const result = await testProviderConnection({
+        provider: 'klarna',
+        environment: 'sandbox',
+        plaintext: loaded.plaintext,
+      });
+      expect(result.ok).toBe(false);
+      expect(result.reason).toBe('no real credentials');
     });
 
     it('reports an orphaned reference as not testable rather than as a valid credential', async () => {
@@ -515,9 +538,45 @@ describe.skipIf(!CAN_RUN)('M5 provider credentials in Vault (live Supabase)', ()
       );
       expect(loaded.plaintext).toBeNull();
 
-      const result = testProviderConnection({ provider: 'klarna', plaintext: loaded.plaintext });
+      const result = await testProviderConnection({
+        provider: 'klarna',
+        environment: 'sandbox',
+        plaintext: loaded.plaintext,
+      });
       expect(result.ok).toBe(false);
+      expect(result.reason).toBe('missing');
       expect(result.error).toBe('No credential is stored for this provider and environment.');
+    });
+  });
+
+  describe.runIf(HAS_KLARNA_KEYS)('klarna connection test with real sandbox keys', () => {
+    it('reports ok for a genuine sandbox key stored in Vault', async () => {
+      await rotateCredential(depsFor(merchantB), merchantB.context, {
+        merchantId: merchantB.merchantId,
+        provider: 'klarna',
+        environment: 'sandbox',
+        plaintext: `${KLARNA_SANDBOX_USERNAME}:${KLARNA_SANDBOX_PASSWORD}`,
+        keyHint: 'real sandbox key',
+      });
+
+      const loaded = assertDefined(
+        await getCredential(depsFor(merchantB), merchantB.context, {
+          merchantId: merchantB.merchantId,
+          provider: 'klarna',
+          environment: 'sandbox',
+        }),
+        'expected the rotated sandbox credential to be loadable',
+      );
+
+      const result = await testProviderConnection({
+        provider: 'klarna',
+        environment: 'sandbox',
+        plaintext: loaded.plaintext,
+      });
+
+      expect(result.ok).toBe(true);
+      expect(result.reason).toBeNull();
+      expect(result.error).toBeNull();
     });
   });
 

@@ -15,6 +15,9 @@ import { defineConfig } from 'vitest/config';
 export default defineConfig({
   resolve: {
     alias: {
+      '@payrata/provider-adapters': fileURLToPath(
+        new URL('../../packages/provider-adapters/src/index.ts', import.meta.url),
+      ),
       '@payrata/shared': fileURLToPath(
         new URL('../../packages/shared/src/index.ts', import.meta.url),
       ),
