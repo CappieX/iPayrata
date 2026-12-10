@@ -27,9 +27,9 @@ interface RouteParams {
  * a non-existent one, so the route answers 404 rather than leaking its existence.
  *
  * The credential is decrypted server-side and handed to
- * `testProviderConnection`. For Klarna that makes one authenticated sandbox call
- * (`KlarnaAdapter.ping`); for Scalapay it is still a shape check, as M7 owns
- * that adapter. Either way only the verdict leaves the server, never the secret.
+ * `testProviderConnection`, which makes one authenticated sandbox call through
+ * the provider's adapter (`KlarnaAdapter.ping` or `ScalapayAdapter.ping`). Either
+ * way only the verdict leaves the server, never the secret.
  * `provider_credentials` is readable by owners/admins, so a member holding
  * `credentials:read` with a lower-ranking role would already have been refused by
  * RLS — the service refuses them explicitly with 403 before that point.
@@ -61,10 +61,9 @@ export async function POST(_request: Request, { params }: RouteParams): Promise<
       plaintext: credential?.plaintext ?? null,
     });
 
-    // TODO: integration test for connection_tested audit event in the route.
-    // This event cannot be asserted in isolation because `loadActorContext`
-    // resolves the actor through `next/headers`; the M6 integration suite closes
-    // it by driving this route over HTTP (Supertest or Playwright).
+    // Asserted over HTTP by tests/integration/provider-connection-http.test.ts,
+    // which drives this route against a spawned `next start` because
+    // `loadActorContext` resolves the actor through `next/headers`.
     await recordProviderAuditEvent(
       supabase,
       configuration.merchantId,
