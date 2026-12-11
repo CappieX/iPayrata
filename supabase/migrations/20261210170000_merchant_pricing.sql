@@ -50,7 +50,7 @@ alter table public.merchant_pricing enable row level security;
 
 create policy "merchant members read own pricing" on public.merchant_pricing
   for select to authenticated
-  using (merchant_id = any (private.fn_current_merchant_ids()));
+  using (merchant_id in (select private.fn_current_merchant_ids()));
 
 create policy "owner admin write pricing" on public.merchant_pricing
   for all to authenticated
