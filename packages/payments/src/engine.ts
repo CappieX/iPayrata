@@ -36,9 +36,10 @@ import { assertTransition, canTransition } from './state-machine';
  *   * every status change goes through {@link assertTransition} — the same graph
  *     the database trigger enforces — and is written to the append-only
  *     `transaction_events` log by the store's `recordTransition`;
- *   * one provider is called per run (no waterfall; that is M9) and each attempt
- *     is recorded in `transaction_attempts`, keyed so a retry cannot duplicate
- *     it (`transaction_id` + `attempt_number`);
+ *   * a caller may supply a *chain* of providers (`provider` first, then
+ *     `fallbackProviders`). Fallback is tried only after a conclusive, retryable
+ *     failure, and each provider call is recorded in `transaction_attempts`,
+ *     keyed so a retry cannot duplicate it (`transaction_id` + `attempt_number`);
  *   * a transaction is idempotent on `(merchant_id, idempotency_key)`: replaying
  *     the same request returns the original transaction without calling the
  *     provider again;
@@ -47,6 +48,31 @@ import { assertTransition, canTransition } from './state-machine';
  *   * the transaction is only moved to `captured` when a provider result
  *     confirms an authorization ({@link assertCapturableFromProviderResult}),
  *     never on a bare status update.
+ *
+ * Waterfall decision table (M9)
+ * -----------------------------
+ * When `input.fallbackProviders` names at least one further provider, the engine
+ * tries them in order after a failure of the previous one. The decision is driven
+ * by the normalized error's *classification*, and only from `provider_processing`
+ * — i.e. before any authorization exists — because retrying after an
+ * authorization would create a second, duplicate payment.
+ *
+ * | Provider A outcome            | Action                                                        |
+ * | ----------------------------- | ------------------------------------------------------------- |
+ * | soft error (`canFallbackToNextProvider`) | Retry with Provider B (if configured). Record attempt 2. |
+ * | hard error (conclusive, not retryable)   | No retry. Transition to `failed`.                       |
+ * | unknown (timeout, network)               | Transition to `pending_reconciliation`. **Never retry.** |
+ *
+ * The critical invariant: if Provider A's outcome is **unknown**, Provider B is
+ * never called. A timeout does not mean failure — the request may already have
+ * been applied at the provider — so retrying risks a double charge. This is the
+ * single most important rule in the waterfall, and it is enforced by
+ * {@link canFallbackToNextProvider} (which requires a *conclusive* failure)
+ * rather than by the calling code.
+ *
+ * Every provider call records a `transaction_attempts` row (`attempt_number` 1 =
+ * A, 2 = B); every status change — and the provider switch when falling back —
+ * records a `transaction_events` row.
  */
 
 /** Actor recorded against an event row (mirror of the DB check constraint). */
@@ -168,7 +194,16 @@ export interface TransactionEngineOptions {
 
 export interface RunPaymentInput {
   readonly merchantId: string;
+  /** Provider A — always tried first. */
   readonly provider: PaymentProvider;
+  /**
+   * Providers tried, in order, only after Provider A (or the previous fallback)
+   * fails with a *conclusive, retryable* error. The engine does not know which
+   * providers a merchant has configured; the caller supplies this list already
+   * filtered to the ones that are (enabled config + stored credential). An empty
+   * or omitted list means no waterfall: Provider A's outcome stands.
+   */
+  readonly fallbackProviders?: readonly PaymentProvider[];
   readonly amount: Money;
   readonly reference: string;
   readonly description?: string;
@@ -288,9 +323,42 @@ function statusFromProviderResult(result: ProviderPaymentResult): TransactionSta
 const CREATED_REASON = 'Transaction created.';
 const ROUTING_REASON = 'Provider selected.';
 const PROCESSING_REASON = 'Provider accepted the payment for processing.';
+const FALLBACK_REASON = 'Provider failed conclusively; falling back to the next provider.';
 const AUTHORIZED_REASON = 'Provider confirmed the authorization.';
 const CAPTURED_REASON = 'Provider confirmed the capture.';
 const RECONCILIATION_REASON = 'Provider outcome could not be determined; held for reconciliation.';
+
+/**
+ * Provider A first, then the fallbacks, with duplicates removed. The primary is
+ * never re-tried as its own fallback, so `['klarna'], ['klarna', 'scalapay']`
+ * cannot call Klarna twice.
+ */
+function buildProviderChain(
+  primary: PaymentProvider,
+  fallbacks: readonly PaymentProvider[] | undefined,
+): readonly PaymentProvider[] {
+  const chain: PaymentProvider[] = [primary];
+  for (const provider of fallbacks ?? []) {
+    if (!chain.includes(provider)) {
+      chain.push(provider);
+    }
+  }
+  return chain;
+}
+
+/**
+ * The outcome of one provider attempt: either a finished run, or a failure the
+ * caller must route (fall back or fail).
+ */
+type AttemptRun =
+  | { readonly kind: 'success'; readonly result: PaymentRunResult }
+  | {
+      readonly kind: 'failure';
+      readonly transaction: StoredTransaction;
+      readonly error: NormalizedProviderError;
+      readonly timedOut: boolean;
+      readonly callName: string;
+    };
 
 /**
  * Drives a single payment through the state machine.
@@ -325,12 +393,18 @@ export async function runPayment(
     };
   }
 
-  const adapter = options.getAdapter(input.provider);
-  if (adapter.provider !== input.provider) {
-    throw new PaymentDomainError(
-      `Adapter mismatch: requested '${input.provider}' but the resolver returned '${adapter.provider}'.`,
-    );
-  }
+  // Resolve every provider in the chain up front: a mis-wired resolver should
+  // fail before anything is written, not halfway through a live payment.
+  const chain = buildProviderChain(input.provider, input.fallbackProviders);
+  const plan = chain.map((provider) => {
+    const adapter = options.getAdapter(provider);
+    if (adapter.provider !== provider) {
+      throw new PaymentDomainError(
+        `Adapter mismatch: requested '${provider}' but the resolver returned '${adapter.provider}'.`,
+      );
+    }
+    return { provider, adapter } as const;
+  });
 
   const actorType: EventActorType = input.actorUserId ? 'user' : 'system';
   const actorUserId = input.actorUserId ?? null;
@@ -388,8 +462,10 @@ export async function runPayment(
     completedAt: now().toISOString(),
   });
 
-  // --- attempt + routing ---------------------------------------------------
-  const attempt = await options.store.createAttempt({
+  // --- attempt 1 + routing -------------------------------------------------
+  // Attempt 1 is always Provider A; the chain's later entries are reached only
+  // after a conclusive, retryable failure of the previous one.
+  let attempt = await options.store.createAttempt({
     transactionId: transaction.id,
     merchantId: input.merchantId,
     attemptNumber: 1,
@@ -432,165 +508,278 @@ export async function runPayment(
     idempotencyKey,
   };
 
-  const fail = async (
-    current: StoredTransaction,
+  /** Persists only the attempt row outcome; the status transition is the caller's. */
+  const recordAttemptFailure = async (
+    attemptId: string,
     error: NormalizedProviderError,
     timedOut: boolean,
-    callName: string,
-  ): Promise<PaymentRunResult> => {
-    const next = failureStatus(current.status, error);
+  ): Promise<void> => {
     await options.store.updateAttempt({
-      attemptId: attempt.id,
+      attemptId,
       status: attemptStatusForFailure(error, timedOut),
       errorCategory: error.category,
       errorMessage: error.message,
       completedAt: now().toISOString(),
     });
-    const updated = await transition(
-      current,
-      next,
-      next === 'failed' ? `${callName} failed.` : RECONCILIATION_REASON,
-      {
-        call: callName,
-        error_category: error.category,
-        retryable: canFallbackToNextProvider(error),
-      },
-    );
-    return {
-      transactionId: updated.id,
-      status: updated.status,
-      provider: input.provider,
-      providerReference: null,
-      amount: input.amount,
-      attemptId: attempt.id,
-      replayed: false,
-    };
   };
 
-  // --- createPayment (already in provider_processing) ----------------------
-  const created = await callProvider(adapter, timeoutMs, () => adapter.createPayment(request));
-  if (!created.ok) {
-    return fail(transaction, created.error, created.timedOut, 'createPayment');
-  }
-  const createdStatus = statusFromProviderResult(created.value);
-  if (createdStatus === 'failed' || createdStatus === 'cancelled') {
-    return fail(
-      transaction,
-      {
-        provider: input.provider,
-        category: 'provider_rejected',
-        message: `Provider reported '${created.value.status}' when creating the payment.`,
-      },
-      false,
-      'createPayment',
-    );
-  }
-  if (createdStatus === 'pending_reconciliation') {
-    return fail(
-      transaction,
-      {
-        provider: input.provider,
-        category: 'unknown',
-        message: `Provider reported '${created.value.status}' when creating the payment.`,
-      },
-      false,
-      'createPayment',
-    );
-  }
-  await options.store.updateAttempt({
-    attemptId: attempt.id,
-    status: 'processing',
-    providerReference: created.value.providerReference,
-    responsePayload: created.value,
-  });
-
-  // --- authorize -> authorized ---------------------------------------------
-  const authorized = await callProvider(adapter, timeoutMs, () => adapter.authorize(request));
-  if (!authorized.ok) {
-    return fail(transaction, authorized.error, authorized.timedOut, 'authorize');
-  }
-  const authorizedStatus = statusFromProviderResult(authorized.value);
-  if (authorizedStatus !== 'authorized' && authorizedStatus !== 'captured') {
-    // The provider answered, but not with a confirmed authorization. A reported
-    // failure/cancellation is conclusive; anything else is an indeterminate
-    // outcome. In neither case may the transaction be captured.
-    return fail(
-      transaction,
-      {
-        provider: input.provider,
-        category:
-          authorizedStatus === 'failed' || authorizedStatus === 'cancelled'
-            ? 'provider_rejected'
-            : 'unknown',
-        message: `Provider reported '${authorized.value.status}' after authorize.`,
-      },
-      false,
-      'authorize',
-    );
-  }
-  await options.store.updateAttempt({
-    attemptId: attempt.id,
-    status: 'authorized',
-    providerReference: authorized.value.providerReference,
-    responsePayload: authorized.value,
-  });
-  transaction = await transition(transaction, 'authorized', AUTHORIZED_REASON, {
-    provider_reference: authorized.value.providerReference,
-  });
-
-  const providerReference = authorized.value.providerReference;
-
-  // A provider that already reports the payment captured needs no capture call.
-  if (authorizedStatus === 'captured') {
-    assertCapturableFromProviderResult(authorized.value.status);
-    assertCaptureAllowed(transaction.status);
+  /**
+   * Runs one provider attempt end to end. It persists a failure on the *attempt*
+   * row but never writes a failure *status transition*: the caller decides
+   * between falling back and failing, so that decision lives in exactly one place.
+   */
+  const runAttempt = async (
+    adapter: EngineAdapter,
+    activeAttempt: StoredAttempt,
+    current: StoredTransaction,
+    provider: PaymentProvider,
+  ): Promise<AttemptRun> => {
+    // --- createPayment (already in provider_processing) --------------------
+    const created = await callProvider(adapter, timeoutMs, () => adapter.createPayment(request));
+    if (!created.ok) {
+      return {
+        kind: 'failure',
+        transaction: current,
+        error: created.error,
+        timedOut: created.timedOut,
+        callName: 'createPayment',
+      };
+    }
+    const createdStatus = statusFromProviderResult(created.value);
+    if (createdStatus === 'failed' || createdStatus === 'cancelled') {
+      return {
+        kind: 'failure',
+        transaction: current,
+        error: {
+          provider,
+          category: 'provider_rejected',
+          message: `Provider reported '${created.value.status}' when creating the payment.`,
+        },
+        timedOut: false,
+        callName: 'createPayment',
+      };
+    }
+    if (createdStatus === 'pending_reconciliation') {
+      return {
+        kind: 'failure',
+        transaction: current,
+        error: {
+          provider,
+          category: 'unknown',
+          message: `Provider reported '${created.value.status}' when creating the payment.`,
+        },
+        timedOut: false,
+        callName: 'createPayment',
+      };
+    }
     await options.store.updateAttempt({
-      attemptId: attempt.id,
+      attemptId: activeAttempt.id,
+      status: 'processing',
+      providerReference: created.value.providerReference,
+      responsePayload: created.value,
+    });
+
+    // --- authorize -> authorized -------------------------------------------
+    const authorized = await callProvider(adapter, timeoutMs, () => adapter.authorize(request));
+    if (!authorized.ok) {
+      return {
+        kind: 'failure',
+        transaction: current,
+        error: authorized.error,
+        timedOut: authorized.timedOut,
+        callName: 'authorize',
+      };
+    }
+    const authorizedStatus = statusFromProviderResult(authorized.value);
+    if (authorizedStatus !== 'authorized' && authorizedStatus !== 'captured') {
+      // The provider answered, but not with a confirmed authorization. A reported
+      // failure/cancellation is conclusive; anything else is an indeterminate
+      // outcome. In neither case may the transaction be captured.
+      return {
+        kind: 'failure',
+        transaction: current,
+        error: {
+          provider,
+          category:
+            authorizedStatus === 'failed' || authorizedStatus === 'cancelled'
+              ? 'provider_rejected'
+              : 'unknown',
+          message: `Provider reported '${authorized.value.status}' after authorize.`,
+        },
+        timedOut: false,
+        callName: 'authorize',
+      };
+    }
+    await options.store.updateAttempt({
+      attemptId: activeAttempt.id,
+      status: 'authorized',
+      providerReference: authorized.value.providerReference,
+      responsePayload: authorized.value,
+    });
+    const authorizedTxn = await transition(current, 'authorized', AUTHORIZED_REASON, {
+      provider_reference: authorized.value.providerReference,
+    });
+    const providerReference = authorized.value.providerReference;
+
+    // A provider that already reports the payment captured needs no capture call.
+    if (authorizedStatus === 'captured') {
+      assertCapturableFromProviderResult(authorized.value.status);
+      assertCaptureAllowed(authorizedTxn.status);
+      await options.store.updateAttempt({
+        attemptId: activeAttempt.id,
+        status: 'captured',
+        providerReference,
+        completedAt: now().toISOString(),
+      });
+      const captured = await transition(authorizedTxn, 'captured', CAPTURED_REASON, {
+        provider_reference: providerReference,
+        confirmed_by: 'authorize',
+      });
+      return {
+        kind: 'success',
+        result: {
+          transactionId: captured.id,
+          status: captured.status,
+          provider,
+          providerReference,
+          amount: input.amount,
+          attemptId: activeAttempt.id,
+          replayed: false,
+        },
+      };
+    }
+
+    // --- capture -> captured -----------------------------------------------
+    const captured = await callProvider(adapter, timeoutMs, () =>
+      adapter.capture({ providerReference, amount: input.amount }),
+    );
+    if (!captured.ok) {
+      // `authorized` is already past the point of no return: a second provider
+      // could create a second charge, so this never falls back. The caller holds
+      // the transaction for reconciliation instead.
+      return {
+        kind: 'failure',
+        transaction: authorizedTxn,
+        error: captured.error,
+        timedOut: captured.timedOut,
+        callName: 'capture',
+      };
+    }
+    assertCapturableFromProviderResult(captured.value.status);
+    assertCaptureAllowed(authorizedTxn.status);
+    await options.store.updateAttempt({
+      attemptId: activeAttempt.id,
       status: 'captured',
-      providerReference,
+      providerReference: captured.value.providerReference,
+      responsePayload: captured.value,
       completedAt: now().toISOString(),
     });
-    const captured = await transition(transaction, 'captured', CAPTURED_REASON, {
-      provider_reference: providerReference,
-      confirmed_by: 'authorize',
+    const done = await transition(authorizedTxn, 'captured', CAPTURED_REASON, {
+      provider_reference: captured.value.providerReference,
     });
     return {
-      transactionId: captured.id,
-      status: captured.status,
-      provider: input.provider,
-      providerReference,
-      amount: input.amount,
-      attemptId: attempt.id,
-      replayed: false,
+      kind: 'success',
+      result: {
+        transactionId: done.id,
+        status: done.status,
+        provider,
+        providerReference: captured.value.providerReference,
+        amount: input.amount,
+        attemptId: activeAttempt.id,
+        replayed: false,
+      },
     };
+  };
+
+  // --- waterfall -----------------------------------------------------------
+  for (const [index, step] of plan.entries()) {
+    const { provider, adapter } = step;
+    const run = await runAttempt(adapter, attempt, transaction, provider);
+
+    if (run.kind === 'success') {
+      return run.result;
+    }
+
+    await recordAttemptFailure(attempt.id, run.error, run.timedOut);
+
+    const nextProvider = plan[index + 1]?.provider;
+    // Fall back only from `provider_processing` (no authorization exists yet)
+    // and only on a *conclusive, retryable* failure. An unknown outcome never
+    // qualifies, because `canFallbackToNextProvider` requires a conclusive
+    // failure — that is what guarantees Provider B is never called after a
+    // timeout or network error.
+    const shouldFallback =
+      nextProvider !== undefined &&
+      run.transaction.status === 'provider_processing' &&
+      canFallbackToNextProvider(run.error);
+
+    if (!shouldFallback) {
+      const next = failureStatus(run.transaction.status, run.error);
+      const updated = await transition(
+        run.transaction,
+        next,
+        next === 'failed' ? `${run.callName} failed.` : RECONCILIATION_REASON,
+        {
+          call: run.callName,
+          error_category: run.error.category,
+          retryable: canFallbackToNextProvider(run.error),
+        },
+      );
+      return {
+        transactionId: updated.id,
+        status: updated.status,
+        provider,
+        providerReference: null,
+        amount: input.amount,
+        attemptId: attempt.id,
+        replayed: false,
+      };
+    }
+
+    // Start attempt N+1 on the next provider. The provider switch is a
+    // same-status `provider_processing -> provider_processing` event. The app
+    // state machine has no self edge, so it is written through the store
+    // directly, mirroring the database trigger's explicitly-allowed same-status
+    // update; the transaction stays in `provider_processing` throughout.
+    const attemptNumber = index + 2;
+    const nextAttempt = await options.store.createAttempt({
+      transactionId: run.transaction.id,
+      merchantId: input.merchantId,
+      attemptNumber,
+      provider: nextProvider,
+      idempotencyKey: attemptIdempotencyKey({
+        transactionId: run.transaction.id,
+        attemptNumber,
+        provider: nextProvider,
+      }),
+      amountMinor: input.amount.amountMinor,
+      currency: input.amount.currency,
+      startedAt: now().toISOString(),
+    });
+    await options.store.recordTransition({
+      transactionId: run.transaction.id,
+      merchantId: run.transaction.merchantId,
+      previousStatus: 'provider_processing',
+      newStatus: 'provider_processing',
+      provider: nextProvider,
+      attemptId: nextAttempt.id,
+      actorType,
+      actorUserId,
+      reason: FALLBACK_REASON,
+      metadata: {
+        from_provider: provider,
+        to_provider: nextProvider,
+        attempt_number: attemptNumber,
+        error_category: run.error.category,
+      },
+      completedAt: now().toISOString(),
+      patch: { provider: nextProvider, currentAttemptId: nextAttempt.id },
+    });
+
+    transaction = { ...run.transaction, provider: nextProvider, attemptId: nextAttempt.id };
+    attempt = nextAttempt;
   }
 
-  // --- capture -> captured -------------------------------------------------
-  const captured = await callProvider(adapter, timeoutMs, () =>
-    adapter.capture({ providerReference, amount: input.amount }),
-  );
-  if (!captured.ok) {
-    return fail(transaction, captured.error, captured.timedOut, 'capture');
-  }
-  assertCapturableFromProviderResult(captured.value.status);
-  assertCaptureAllowed(transaction.status);
-  await options.store.updateAttempt({
-    attemptId: attempt.id,
-    status: 'captured',
-    providerReference: captured.value.providerReference,
-    responsePayload: captured.value,
-    completedAt: now().toISOString(),
-  });
-  const done = await transition(transaction, 'captured', CAPTURED_REASON, {
-    provider_reference: captured.value.providerReference,
-  });
-  return {
-    transactionId: done.id,
-    status: done.status,
-    provider: input.provider,
-    providerReference: captured.value.providerReference,
-    amount: input.amount,
-    attemptId: attempt.id,
-    replayed: false,
-  };
+  // Unreachable: the final provider always returns (success or failure).
+  throw new PaymentDomainError('Provider chain produced no result.');
 }

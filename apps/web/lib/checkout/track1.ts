@@ -44,6 +44,7 @@ import type { ActorContext } from '../auth/context';
 import { conflict, forbidden, fromDatabase, notFound, validationError } from '../auth/errors';
 import { requireMerchantPermission } from '../auth/guard';
 import { createSupabaseTransactionStore } from '../payments/store';
+import { resolveApplicationFee } from '../pricing/pricing';
 import { stripeMode } from '../stripe/client';
 import { loadStripeAccount } from '../stripe/connect';
 import { createDirectCharge, directChargeTransactionStatus } from '../stripe/direct-charge';
@@ -168,6 +169,18 @@ export async function createTrack1Checkout(
     };
   }
 
+  // The fee lives in `merchant_pricing` unless the caller overrode it. Resolved
+  // before the transaction is created so a missing pricing row fails without
+  // leaving a stray ledger row behind.
+  const applicationFeeMinor = await resolveApplicationFee(deps.client, {
+    merchantId: input.merchant_id,
+    provider: 'stripe',
+    amountMinor: input.amount_minor,
+    ...(input.application_fee_minor !== undefined
+      ? { overrideMinor: input.application_fee_minor }
+      : {}),
+  });
+
   const transaction = await store.createTransaction({
     merchantId: input.merchant_id,
     idempotencyKey,
@@ -248,7 +261,7 @@ export async function createTrack1Checkout(
         stripeAccountId: account.stripeAccountId,
         amountMinor: input.amount_minor,
         currency: input.currency,
-        applicationFeeMinor: input.application_fee_minor,
+        applicationFeeMinor,
         environment,
         ...(input.description !== undefined ? { description: input.description } : {}),
         metadata: {
