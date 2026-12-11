@@ -381,3 +381,255 @@ describe('transaction engine', () => {
     expect(new ProviderCallTimeoutError(5).message).toContain('5ms');
   });
 });
+
+describe('transaction engine waterfall (M9)', () => {
+  function adapterFor(
+    provider: PaymentProvider,
+    overrides: Partial<EngineAdapter> = {},
+  ): EngineAdapter {
+    return {
+      provider,
+      createPayment: async (request) =>
+        result('initiated', `ref_create_${provider}`, request.amount, provider),
+      authorize: async (request) =>
+        result('authorized', `ref_auth_${provider}`, request.amount, provider),
+      capture: async ({ providerReference, amount }) =>
+        result('captured', providerReference, amount, provider),
+      normalizeError: (error) =>
+        normalize(error, (error as { category?: ErrorCategory }).category ?? 'provider_outage'),
+      ...overrides,
+    };
+  }
+
+  function softFailure(provider: PaymentProvider): NormalizedProviderError {
+    return { provider, category: 'provider_outage', message: 'provider outage' };
+  }
+
+  function hardFailure(provider: PaymentProvider): NormalizedProviderError {
+    return { provider, category: 'provider_rejected', message: 'payment rejected' };
+  }
+
+  const resolver =
+    (adapters: Partial<Record<PaymentProvider, EngineAdapter>>) =>
+    (provider: PaymentProvider): EngineAdapter => {
+      const adapter = adapters[provider];
+      if (adapter === undefined) {
+        throw new Error(`no adapter registered for ${provider}`);
+      }
+      return adapter;
+    };
+
+  it('retries on Provider B after a soft failure of Provider A, recording attempt 2', async () => {
+    const store = new InMemoryStore();
+    const klarna = adapterFor('klarna', {
+      createPayment: async () => {
+        throw new Error('klarna down');
+      },
+      normalizeError: () => softFailure('klarna'),
+    });
+    const scalapayCreate = vi.fn(async (request: Parameters<EngineAdapter['createPayment']>[0]) =>
+      result('initiated', 'ref_b', request.amount, 'scalapay'),
+    );
+    const scalapay = adapterFor('scalapay', { createPayment: scalapayCreate });
+
+    const outcome = await runPayment(
+      { store, getAdapter: resolver({ klarna, scalapay }) },
+      baseInput({ provider: 'klarna', fallbackProviders: ['scalapay'] }),
+    );
+
+    expect(outcome.status).toBe('captured');
+    expect(outcome.provider).toBe('scalapay');
+    expect(scalapayCreate).toHaveBeenCalledTimes(1);
+    expect(store.attempts.size).toBe(2);
+
+    const attempts = [...store.attempts.values()].sort((a, b) => a.attemptNumber - b.attemptNumber);
+    expect(attempts[0]?.provider).toBe('klarna');
+    expect(attempts[0]?.attemptNumber).toBe(1);
+    expect(attempts[0]?.status).toBe('failed');
+    expect(attempts[1]?.provider).toBe('scalapay');
+    expect(attempts[1]?.attemptNumber).toBe(2);
+    expect(attempts[1]?.status).toBe('captured');
+
+    // Two `provider_processing` entries: the initial one and the fallback switch.
+    expect(store.statusSequence()).toEqual([
+      'initiated',
+      'routing',
+      'provider_processing',
+      'provider_processing',
+      'authorized',
+      'captured',
+    ]);
+    const switchEvent = store.events.find((event) => event.reason?.includes('falling back'));
+    expect(switchEvent?.previousStatus).toBe('provider_processing');
+    expect(switchEvent?.newStatus).toBe('provider_processing');
+    expect(switchEvent?.provider).toBe('scalapay');
+    expect(switchEvent?.metadata).toMatchObject({
+      from_provider: 'klarna',
+      to_provider: 'scalapay',
+    });
+  });
+
+  it('does not retry after a hard (conclusive, non-retryable) failure of Provider A', async () => {
+    const store = new InMemoryStore();
+    const klarna = adapterFor('klarna', {
+      createPayment: async () => {
+        throw new Error('declined');
+      },
+      normalizeError: () => hardFailure('klarna'),
+    });
+    const scalapayCreate = vi.fn(async () => result('initiated', 'ref_b', AMOUNT, 'scalapay'));
+    const scalapay = adapterFor('scalapay', { createPayment: scalapayCreate });
+
+    const outcome = await runPayment(
+      { store, getAdapter: resolver({ klarna, scalapay }) },
+      baseInput({ provider: 'klarna', fallbackProviders: ['scalapay'] }),
+    );
+
+    expect(outcome.status).toBe('failed');
+    expect(outcome.provider).toBe('klarna');
+    expect(scalapayCreate).not.toHaveBeenCalled();
+    expect(store.attempts.size).toBe(1);
+    expect(store.statusSequence()).toEqual([
+      'initiated',
+      'routing',
+      'provider_processing',
+      'failed',
+    ]);
+  });
+
+  it('holds for reconciliation and never calls Provider B on a timeout (unknown outcome)', async () => {
+    const store = new InMemoryStore();
+    const klarna = adapterFor('klarna', {
+      authorize: () => new Promise<ProviderPaymentResult>(() => {}),
+    });
+    const scalapayCreate = vi.fn(async () => result('initiated', 'ref_b', AMOUNT, 'scalapay'));
+    const scalapay = adapterFor('scalapay', { createPayment: scalapayCreate });
+
+    const outcome = await runPayment(
+      { store, getAdapter: resolver({ klarna, scalapay }), timeoutMs: 5 },
+      baseInput({ provider: 'klarna', fallbackProviders: ['scalapay'] }),
+    );
+
+    expect(outcome.status).toBe('pending_reconciliation');
+    expect(scalapayCreate).not.toHaveBeenCalled();
+    expect(store.attempts.size).toBe(1);
+    const attempt = [...store.attempts.values()][0];
+    // A timeout is explicitly an unknown outcome, not a failure.
+    expect(attempt?.status).toBe('timed_out');
+    expect(attempt?.errorCategory).toBe('unknown');
+    expect(store.events.some((event) => event.reason?.includes('falling back'))).toBe(false);
+  });
+
+  it('never calls Provider B when Provider A throws an unknown (non-conclusive) error', async () => {
+    const store = new InMemoryStore();
+    const klarna = adapterFor('klarna', {
+      createPayment: async () => {
+        throw new Error('gateway exploded');
+      },
+      normalizeError: () => ({ provider: 'klarna', category: 'unknown', message: 'indeterminate' }),
+    });
+    const scalapayCreate = vi.fn(async () => result('initiated', 'ref_b', AMOUNT, 'scalapay'));
+    const scalapay = adapterFor('scalapay', { createPayment: scalapayCreate });
+
+    const outcome = await runPayment(
+      { store, getAdapter: resolver({ klarna, scalapay }) },
+      baseInput({ provider: 'klarna', fallbackProviders: ['scalapay'] }),
+    );
+
+    expect(outcome.status).toBe('pending_reconciliation');
+    expect(scalapayCreate).not.toHaveBeenCalled();
+    expect(store.attempts.size).toBe(1);
+  });
+
+  it('does not fall back once a provider has authorized, to avoid a double charge', async () => {
+    const store = new InMemoryStore();
+    const klarna = adapterFor('klarna', {
+      capture: async () => {
+        throw new Error('capture refused');
+      },
+      normalizeError: () => hardFailure('klarna'),
+    });
+    const scalapayCreate = vi.fn(async () => result('initiated', 'ref_b', AMOUNT, 'scalapay'));
+    const scalapay = adapterFor('scalapay', { createPayment: scalapayCreate });
+
+    const outcome = await runPayment(
+      { store, getAdapter: resolver({ klarna, scalapay }) },
+      baseInput({ provider: 'klarna', fallbackProviders: ['scalapay'] }),
+    );
+
+    // `authorized` is past the point where a second provider is safe.
+    expect(outcome.status).toBe('pending_reconciliation');
+    expect(scalapayCreate).not.toHaveBeenCalled();
+    expect(store.attempts.size).toBe(1);
+    expect(store.statusSequence()).toEqual([
+      'initiated',
+      'routing',
+      'provider_processing',
+      'authorized',
+      'pending_reconciliation',
+    ]);
+  });
+
+  it('fails when both providers fail conclusively', async () => {
+    const store = new InMemoryStore();
+    const klarna = adapterFor('klarna', {
+      createPayment: async () => {
+        throw new Error('a');
+      },
+      normalizeError: () => softFailure('klarna'),
+    });
+    const scalapay = adapterFor('scalapay', {
+      createPayment: async () => {
+        throw new Error('b');
+      },
+      normalizeError: () => softFailure('scalapay'),
+    });
+
+    const outcome = await runPayment(
+      { store, getAdapter: resolver({ klarna, scalapay }) },
+      baseInput({ provider: 'klarna', fallbackProviders: ['scalapay'] }),
+    );
+
+    expect(outcome.status).toBe('failed');
+    expect(outcome.provider).toBe('scalapay');
+    expect(store.attempts.size).toBe(2);
+  });
+
+  it('leaves Provider A outcome standing when no fallback is configured', async () => {
+    const store = new InMemoryStore();
+    const klarna = adapterFor('klarna', {
+      createPayment: async () => {
+        throw new Error('a');
+      },
+      normalizeError: () => softFailure('klarna'),
+    });
+
+    const outcome = await runPayment(
+      { store, getAdapter: resolver({ klarna }) },
+      baseInput({ provider: 'klarna' }),
+    );
+
+    expect(outcome.status).toBe('failed');
+    expect(store.attempts.size).toBe(1);
+  });
+
+  it('never tries the primary provider twice when it is also listed as a fallback', async () => {
+    const store = new InMemoryStore();
+    const createPayment = vi.fn(async () => {
+      throw new Error('down');
+    });
+    const klarna = adapterFor('klarna', {
+      createPayment,
+      normalizeError: () => softFailure('klarna'),
+    });
+
+    const outcome = await runPayment(
+      { store, getAdapter: resolver({ klarna }) },
+      baseInput({ provider: 'klarna', fallbackProviders: ['klarna'] }),
+    );
+
+    expect(outcome.status).toBe('failed');
+    expect(createPayment).toHaveBeenCalledTimes(1);
+    expect(store.attempts.size).toBe(1);
+  });
+});
